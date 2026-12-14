@@ -1,0 +1,31 @@
+# netmuxd in "shim" mode for Impactor's Wi-Fi refresh.
+#
+# Your distro's usbmuxd keeps handling USB. netmuxd listens on a second socket,
+# forwards USB requests to usbmuxd and adds iPhones/iPads it finds on Wi-Fi.
+# Impactor uses /run/netmuxd/usbmuxd automatically while this service runs.
+#
+# Install: see docs/linux-wifi-refresh.md
+[Unit]
+Description=netmuxd Wi-Fi shim for usbmuxd (Impactor Wi-Fi refresh)
+Documentation=https://github.com/jkcoxson/netmuxd
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/netmuxd --upstream-usbmuxd /var/run/usbmuxd --socket-path /run/netmuxd/usbmuxd
+RuntimeDirectory=netmuxd
+RuntimeDirectoryMode=0755
+Restart=on-failure
+RestartSec=5
+
+# Runs as root so it can read pairing records in /var/lib/lockdown when usbmuxd
+# isn't running (Linux usbmuxd exits after the last USB device is unplugged).
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

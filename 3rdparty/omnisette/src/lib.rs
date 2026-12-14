@@ -96,6 +96,21 @@ impl AnisetteConfiguration {
         self
     }
 
+    pub fn anisette_url_v3(&self) -> &String {
+        &self.anisette_url_v3
+    }
+
+    /// Points remote anisette (v3) at another server, e.g. a self-hosted
+    /// `anisette-v3-server` at `http://localhost:6969`. Surrounding whitespace and
+    /// trailing slashes are removed; an empty value keeps the current server.
+    pub fn set_anisette_url_v3(mut self, anisette_url_v3: String) -> AnisetteConfiguration {
+        let url = anisette_url_v3.trim().trim_end_matches('/');
+        if !url.is_empty() {
+            self.anisette_url_v3 = url.to_string();
+        }
+        self
+    }
+
     pub fn set_macos_serial(mut self, macos_serial: String) -> AnisetteConfiguration {
         self.macos_serial = macos_serial;
         self

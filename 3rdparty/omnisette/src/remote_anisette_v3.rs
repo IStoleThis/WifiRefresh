@@ -184,8 +184,23 @@ fn make_reqwest() -> Result<Client, AnisetteError> {
         .build()?)
 }
 
+/// Maps an anisette server's HTTP(S) URL to the matching WebSocket scheme, so both
+/// public `https://` servers and self-hosted `http://` ones (such as
+/// anisette-v3-server on `http://localhost:6969`) can run the provisioning session.
+pub(crate) fn websocket_url(http_url: &str) -> String {
+    if let Some(rest) = http_url.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = http_url.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        http_url.to_string()
+    }
+}
+
 impl AnisetteClient {
     pub async fn new(url: String) -> Result<AnisetteClient, AnisetteError> {
+        // Avoid `//v3/...` paths when the configured URL ends with a slash.
+        let url = url.trim_end_matches('/').to_string();
         let path = format!("{}/v3/client_info", url);
         let http_client = make_reqwest()?;
         let client_info = http_client
@@ -318,8 +333,7 @@ impl AnisetteClient {
             start_provisioning_url, end_provisioning_url
         );
 
-        let provision_ws_url =
-            format!("{}/v3/provisioning_session", self.url).replace("https://", "wss://");
+        let provision_ws_url = websocket_url(&format!("{}/v3/provisioning_session", self.url));
         let (mut connection, _) = connect_async(&provision_ws_url).await?;
 
         #[derive(Deserialize)]
@@ -518,7 +532,9 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
                     plist::to_file_xml(config_path, state)?;
                     client.get_headers(&state).await?
                 } else {
-                    panic!()
+                    // An unreachable or misbehaving server (easy to hit with a
+                    // self-hosted one) should surface as an error, not abort the app.
+                    return Err(err);
                 }
             }
         };
@@ -529,9 +545,22 @@ impl AnisetteHeadersProvider for RemoteAnisetteProviderV3 {
 #[cfg(test)]
 mod tests {
     use crate::anisette_headers_provider::AnisetteHeadersProvider;
-    use crate::remote_anisette_v3::RemoteAnisetteProviderV3;
+    use crate::remote_anisette_v3::{RemoteAnisetteProviderV3, websocket_url};
     use crate::{AnisetteError, DEFAULT_ANISETTE_URL_V3};
     use log::info;
+
+    #[test]
+    fn websocket_url_maps_schemes() {
+        assert_eq!(
+            websocket_url("https://ani.example.com/v3/provisioning_session"),
+            "wss://ani.example.com/v3/provisioning_session"
+        );
+        assert_eq!(
+            websocket_url("http://localhost:6969/v3/provisioning_session"),
+            "ws://localhost:6969/v3/provisioning_session"
+        );
+        assert_eq!(websocket_url("ws://already"), "ws://already");
+    }
 
     #[tokio::test]
     async fn fetch_anisette_remote_v3() -> Result<(), AnisetteError> {

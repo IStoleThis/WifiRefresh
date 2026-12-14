@@ -5,7 +5,7 @@ use idevice::core_device_proxy::CoreDeviceProxy;
 use idevice::installation_proxy::InstallationProxyClient;
 use idevice::lockdown::LockdownClient;
 use idevice::misagent::MisagentClient;
-use idevice::provider::UsbmuxdProvider;
+use idevice::provider::{IdeviceProvider, UsbmuxdProvider};
 use idevice::remote_pairing::{RemotePairingClient, RpPairingFile};
 use idevice::rsd::RsdHandshake;
 use idevice::usbmuxd::{Connection, UsbmuxdAddr, UsbmuxdDevice};
@@ -23,6 +23,59 @@ use plist::Value;
 pub const CONNECTION_LABEL: &str = "plume_info";
 pub const INSTALLATION_LABEL: &str = "plume_install";
 pub const HOUSE_ARREST_LABEL: &str = "plume_house_arrest";
+
+/// Lockdown domain holding the "Show this iPhone when on Wi-Fi" switch.
+const WIRELESS_LOCKDOWN_DOMAIN: &str = "com.apple.mobile.wireless_lockdown";
+
+/// Socket the netmuxd shim from `package/linux/netmuxd.service` listens on. netmuxd
+/// relays the system usbmuxd's USB devices and adds Wi-Fi ones, so when it's running
+/// Impactor talks to it instead and can refresh apps without a cable.
+#[cfg(target_os = "linux")]
+pub const NETMUXD_SOCKET_PATH: &str = "/run/netmuxd/usbmuxd";
+
+/// The usbmuxd-protocol daemon to talk to.
+///
+/// Order: `USBMUXD_SOCKET_ADDRESS` (unix socket path or `IP:port`), then on Linux a
+/// running netmuxd shim at [`NETMUXD_SOCKET_PATH`], then the platform default.
+pub fn usbmuxd_addr() -> UsbmuxdAddr {
+    if std::env::var_os("USBMUXD_SOCKET_ADDRESS").is_some() {
+        match UsbmuxdAddr::from_env_var() {
+            Ok(addr) => return addr,
+            Err(e) => log::warn!("Ignoring invalid USBMUXD_SOCKET_ADDRESS: {e}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    if std::os::unix::net::UnixStream::connect(NETMUXD_SOCKET_PATH).is_ok() {
+        return UsbmuxdAddr::UnixSocket(NETMUXD_SOCKET_PATH.to_string());
+    }
+
+    UsbmuxdAddr::default()
+}
+
+fn is_default_addr(addr: &UsbmuxdAddr) -> bool {
+    match (addr, &UsbmuxdAddr::default()) {
+        #[cfg(unix)]
+        (UsbmuxdAddr::UnixSocket(a), UsbmuxdAddr::UnixSocket(b)) => a == b,
+        (UsbmuxdAddr::TcpSocket(a), UsbmuxdAddr::TcpSocket(b)) => a == b,
+        #[allow(unreachable_patterns)]
+        _ => false,
+    }
+}
+
+/// Opens a connection to the daemon from [`usbmuxd_addr`], falling back to the
+/// platform default if that one can't be reached.
+pub async fn usbmuxd_connection() -> Result<UsbmuxdConnection, Error> {
+    let addr = usbmuxd_addr();
+    match addr.connect(0).await {
+        Ok(connection) => Ok(connection),
+        Err(e) if !is_default_addr(&addr) => {
+            log::warn!("Couldn't reach usbmuxd at {addr:?} ({e}); trying the default socket");
+            Ok(UsbmuxdAddr::default().connect(0).await?)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
 
 macro_rules! get_dict_string {
     ($dict:expr, $key:expr) => {
@@ -62,11 +115,87 @@ impl Device {
     }
 
     async fn get_name_from_usbmuxd_device(device: &UsbmuxdDevice) -> Result<String, Error> {
-        let mut lockdown =
-            LockdownClient::connect(&device.to_provider(UsbmuxdAddr::default(), CONNECTION_LABEL))
-                .await?;
-        let values = lockdown.get_value(None, None).await?;
-        Ok(get_dict_string!(values, "DeviceName"))
+        let provider = device.to_provider(usbmuxd_addr(), CONNECTION_LABEL);
+
+        let mut lockdown = LockdownClient::connect(&provider).await?;
+        if let Ok(values) = lockdown.get_value(None, None).await {
+            let name = get_dict_string!(values, "DeviceName");
+            if !name.is_empty() {
+                return Ok(name);
+            }
+        }
+
+        // Over Wi-Fi, lockdownd only answers inside an authenticated session.
+        let mut lockdown = LockdownClient::connect(&provider).await?;
+        let pairing_file = provider.get_pairing_file().await?;
+        lockdown.start_session(&pairing_file).await?;
+        let name = lockdown.get_value(Some("DeviceName"), None).await?;
+        Ok(name.as_string().unwrap_or_default().to_string())
+    }
+
+    /// True when the device is reached over USB.
+    pub fn is_usb(&self) -> bool {
+        matches!(
+            self.usbmuxd_device.as_ref().map(|d| &d.connection_type),
+            Some(Connection::Usb)
+        )
+    }
+
+    /// True when the device is reached over the network (e.g. through netmuxd).
+    pub fn is_network(&self) -> bool {
+        matches!(
+            self.usbmuxd_device.as_ref().map(|d| &d.connection_type),
+            Some(Connection::Network(_))
+        )
+    }
+
+    fn provider(&self, label: &str) -> Result<UsbmuxdProvider, Error> {
+        let device = self
+            .usbmuxd_device
+            .as_ref()
+            .ok_or_else(|| Error::Other("Device is not connected through usbmuxd".to_string()))?;
+        Ok(device.to_provider(usbmuxd_addr(), label))
+    }
+
+    async fn lockdown_session(&self, label: &str) -> Result<LockdownClient, Error> {
+        let provider = self.provider(label)?;
+        let mut lockdown = LockdownClient::connect(&provider).await?;
+        let pairing_file = provider.get_pairing_file().await?;
+        lockdown.start_session(&pairing_file).await?;
+        Ok(lockdown)
+    }
+
+    /// Whether the device accepts connections over Wi-Fi (Finder's "Show this iPhone
+    /// when on Wi-Fi"). A key that was never set reads as off.
+    pub async fn wifi_sync_enabled(&self) -> Result<bool, Error> {
+        let mut lockdown = self.lockdown_session(CONNECTION_LABEL).await?;
+        let value = lockdown
+            .get_value(
+                Some("EnableWifiConnections"),
+                Some(WIRELESS_LOCKDOWN_DOMAIN),
+            )
+            .await;
+
+        match value {
+            Ok(value) => Ok(value.as_boolean().unwrap_or(false)),
+            Err(idevice::IdeviceError::UnexpectedResponse(_)) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Turns Wi-Fi connections on or off. While on, the device advertises itself over
+    /// Bonjour so a network-capable muxer (netmuxd on Linux, Apple's daemon elsewhere)
+    /// can install and refresh apps without a cable. Needs a paired device.
+    pub async fn set_wifi_sync(&self, enabled: bool) -> Result<(), Error> {
+        let mut lockdown = self.lockdown_session(CONNECTION_LABEL).await?;
+        lockdown
+            .set_value(
+                "EnableWifiConnections",
+                enabled.into(),
+                Some(WIRELESS_LOCKDOWN_DOMAIN),
+            )
+            .await?;
+        Ok(())
     }
 
     pub async fn installed_apps(&self) -> Result<Vec<SignerAppReal>, Error> {
@@ -75,10 +204,7 @@ impl Device {
             None => return Err(Error::Other("Device is not connected via USB".to_string())),
         };
 
-        let provider = device.to_provider(
-            UsbmuxdAddr::from_env_var().unwrap_or_default(),
-            INSTALLATION_LABEL,
-        );
+        let provider = device.to_provider(usbmuxd_addr(), INSTALLATION_LABEL);
 
         let mut ic = InstallationProxyClient::connect(&provider).await?;
         let apps = ic.get_apps(Some("User"), None).await?;
@@ -110,10 +236,7 @@ impl Device {
             None => return Err(Error::Other("Device is not connected via USB".to_string())),
         };
 
-        let provider = device.to_provider(
-            UsbmuxdAddr::from_env_var().unwrap_or_default(),
-            INSTALLATION_LABEL,
-        );
+        let provider = device.to_provider(usbmuxd_addr(), INSTALLATION_LABEL);
 
         let mut ic = InstallationProxyClient::connect(&provider).await?;
         let apps = ic.get_apps(Some("User"), None).await?;
@@ -126,10 +249,11 @@ impl Device {
             return Err(Error::Other("Device is not connected via USB".to_string()));
         }
 
-        let provider = self.usbmuxd_device.clone().unwrap().to_provider(
-            UsbmuxdAddr::from_env_var().unwrap_or_default(),
-            INSTALLATION_LABEL,
-        );
+        let provider = self
+            .usbmuxd_device
+            .clone()
+            .unwrap()
+            .to_provider(usbmuxd_addr(), INSTALLATION_LABEL);
 
         let mut mc = MisagentClient::connect(&provider).await?;
         mc.install(profile.data.clone()).await?;
@@ -142,12 +266,13 @@ impl Device {
             return Err(Error::Other("Device is not connected via USB".to_string()));
         }
 
-        let mut usbmuxd = UsbmuxdConnection::default().await?;
+        let mut usbmuxd = usbmuxd_connection().await?;
 
-        let provider = self.usbmuxd_device.clone().unwrap().to_provider(
-            UsbmuxdAddr::from_env_var().unwrap_or_default(),
-            INSTALLATION_LABEL,
-        );
+        let provider = self
+            .usbmuxd_device
+            .clone()
+            .unwrap()
+            .to_provider(usbmuxd_addr(), INSTALLATION_LABEL);
 
         let mut lc = LockdownClient::connect(&provider).await?;
         let id = uuid::Uuid::new_v4().to_string().to_uppercase();
@@ -170,12 +295,12 @@ impl Device {
             return Err(Error::Other("Device is not connected via USB".to_string()));
         }
 
-        let mut usbmuxd = UsbmuxdConnection::default().await?;
+        let mut usbmuxd = usbmuxd_connection().await?;
         let provider = self
             .usbmuxd_device
             .clone()
             .unwrap()
-            .to_provider(UsbmuxdAddr::default(), HOUSE_ARREST_LABEL);
+            .to_provider(usbmuxd_addr(), HOUSE_ARREST_LABEL);
         let mut pairing_file = usbmuxd.get_pair_record(&self.udid).await?;
 
         // saving pairing record requires enabling wifi debugging
@@ -232,7 +357,7 @@ impl Device {
             .usbmuxd_device
             .clone()
             .unwrap()
-            .to_provider(UsbmuxdAddr::default(), HOUSE_ARREST_LABEL);
+            .to_provider(usbmuxd_addr(), HOUSE_ARREST_LABEL);
 
         let pairing_file = self.get_rsd_pairing_file(&provider, path_to_store).await?;
 
@@ -337,10 +462,11 @@ impl Device {
             return Err(Error::Other("Device is not connected via USB".to_string()));
         }
 
-        let provider = self.usbmuxd_device.clone().unwrap().to_provider(
-            UsbmuxdAddr::from_env_var().unwrap_or_default(),
-            INSTALLATION_LABEL,
-        );
+        let provider = self
+            .usbmuxd_device
+            .clone()
+            .unwrap()
+            .to_provider(usbmuxd_addr(), INSTALLATION_LABEL);
 
         let callback = move |(progress, _): (u64, ())| {
             let mut cb = progress_callback.clone();
@@ -388,14 +514,23 @@ impl fmt::Display for Device {
     }
 }
 
-pub async fn get_device_for_id(device_id: &str) -> Result<Device, Error> {
-    let mut usbmuxd = UsbmuxdConnection::default().await?;
-    let usbmuxd_device = usbmuxd
+/// Finds a connected device by usbmuxd device ID or by UDID. When the same device is
+/// visible over both USB and Wi-Fi, the USB connection wins.
+pub async fn get_device_for_id(id: &str) -> Result<Device, Error> {
+    let mut usbmuxd = usbmuxd_connection().await?;
+    let mut matches: Vec<UsbmuxdDevice> = usbmuxd
         .get_devices()
         .await?
         .into_iter()
-        .find(|d| d.device_id.to_string() == device_id)
-        .ok_or_else(|| Error::Other(format!("Device ID {device_id} not found")))?;
+        .filter(|d| d.device_id.to_string() == id || d.udid.eq_ignore_ascii_case(id))
+        .collect();
+
+    matches.sort_by_key(|d| !matches!(d.connection_type, Connection::Usb));
+
+    let usbmuxd_device = matches
+        .into_iter()
+        .next()
+        .ok_or_else(|| Error::Other(format!("Device {id} not found")))?;
 
     Ok(Device::new(usbmuxd_device).await)
 }

@@ -4,9 +4,7 @@ use std::thread;
 use std::time::Duration;
 
 use chrono::Utc;
-use plume_core::{
-    AnisetteConfiguration, CertificateIdentity, MobileProvision, developer::DeveloperSession,
-};
+use plume_core::{CertificateIdentity, MobileProvision, developer::DeveloperSession};
 use plume_store::{AccountStore, RefreshDevice};
 use plume_utils::{Bundle, Device, Signer, SignerMode, SignerOptions};
 
@@ -174,7 +172,7 @@ impl RefreshDaemon {
         let session = DeveloperSession::new(
             account.adsid().clone(),
             account.xcode_gs_token().clone(),
-            AnisetteConfiguration::default().set_configuration_path(get_data_path()),
+            crate::defaults::anisette_config(),
         )
         .await
         .map_err(|e| format!("Failed to create session: {}", e))?;

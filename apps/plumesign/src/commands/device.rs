@@ -1,24 +1,20 @@
 use std::path::PathBuf;
 
 use anyhow::{Error, Ok, Result};
-use clap::Args;
+use clap::{Args, ValueEnum};
 use dialoguer::Select;
-use idevice::{
-    IdeviceService,
-    installation_proxy::InstallationProxyClient,
-    usbmuxd::{UsbmuxdAddr, UsbmuxdConnection},
-};
-use plume_utils::{Device, Package, get_device_for_id};
+use idevice::{IdeviceService, installation_proxy::InstallationProxyClient};
+use plume_utils::{Device, Package, get_device_for_id, usbmuxd_addr, usbmuxd_connection};
 
 #[derive(Debug, Args)]
 #[command(arg_required_else_help = true)]
 pub struct DeviceArgs {
     /// Device UDID to target (optional, will prompt if not provided)
-    #[arg(
-        short = 'u',
-        long = "udid",
-        value_name = "UDID",
-        conflicts_with = "mac"
+    #[arg(short = 'u', long = "udid", value_name = "UDID")]
+    // `--mac` only exists on Apple silicon; naming it elsewhere trips clap's debug checks.
+    #[cfg_attr(
+        all(target_os = "macos", target_arch = "aarch64"),
+        arg(conflicts_with = "mac")
     )]
     pub udid: Option<String>,
     /// Install app at specified path to device (.ipa, .app)
@@ -29,8 +25,11 @@ pub struct DeviceArgs {
         short = 'p',
         long = "pairing",
         value_name = "MAC",
-        conflicts_with = "mac",
         requires = "pairing_path"
+    )]
+    #[cfg_attr(
+        all(target_os = "macos", target_arch = "aarch64"),
+        arg(conflicts_with = "mac")
     )]
     pub pairing: bool,
     /// Path to pairing record to install (i.e. /Documents/pairingFile.plist)
@@ -39,10 +38,21 @@ pub struct DeviceArgs {
     /// App identifier for the app to use for pairing record installation (optional, will prompt if not provided)
     #[arg(long = "pairing-app-identifier", value_name = "IDENTIFIER")]
     pub pairing_app_identifier: Option<String>,
+    /// Turn Wi-Fi sync on or off, or show it. With it on, netmuxd can reach the
+    /// device over Wi-Fi so installs and refreshes work without a cable.
+    #[arg(long = "wifi-sync", value_name = "STATE")]
+    pub wifi_sync: Option<WifiSyncAction>,
     /// Install to connected Mac (arm64 only)
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     #[arg(short = 'm', long = "mac", value_name = "MAC", conflicts_with = "udid")]
     pub mac: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum WifiSyncAction {
+    On,
+    Off,
+    Status,
 }
 
 pub async fn execute(args: DeviceArgs) -> Result<()> {
@@ -92,6 +102,19 @@ pub async fn execute(args: DeviceArgs) -> Result<()> {
             .await?;
     }
 
+    if let Some(action) = args.wifi_sync {
+        if action != WifiSyncAction::Status {
+            device.set_wifi_sync(action == WifiSyncAction::On).await?;
+        }
+
+        let state = if device.wifi_sync_enabled().await? {
+            "on"
+        } else {
+            "off"
+        };
+        log::info!("Wi-Fi sync is {state} for {device}");
+    }
+
     if args.pairing {
         if let Some(pairing_path) = args.pairing_path {
             log::info!(
@@ -118,12 +141,12 @@ pub async fn select_device(device_udid: Option<String>) -> Result<Device> {
         return Ok(get_device_for_id(&udid).await?);
     }
 
-    let mut muxer = UsbmuxdConnection::default().await?;
+    let mut muxer = usbmuxd_connection().await?;
     let devices = muxer.get_devices().await?;
 
     if devices.is_empty() {
         return Err(anyhow::anyhow!(
-            "No devices connected. Please connect a device or specify a UDID with --device-udid"
+            "No devices connected. Please connect a device or specify a UDID with --udid"
         ));
     }
 
@@ -144,10 +167,11 @@ pub async fn select_device(device_udid: Option<String>) -> Result<Device> {
 
 async fn apps(device: &Device) -> Result<String, Error> {
     const INSTALLATION_LABEL: &str = "App Installation";
-    let p = device.usbmuxd_device.clone().unwrap().to_provider(
-        UsbmuxdAddr::from_env_var().unwrap_or_default(),
-        INSTALLATION_LABEL,
-    );
+    let p = device
+        .usbmuxd_device
+        .clone()
+        .unwrap()
+        .to_provider(usbmuxd_addr(), INSTALLATION_LABEL);
 
     let mut lpc = InstallationProxyClient::connect(&p)
         .await

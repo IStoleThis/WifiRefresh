@@ -161,6 +161,48 @@ impl Impactor {
         AccountStore::load_sync(&Some(path)).unwrap_or_default()
     }
 
+    /// Saves the anisette server (`None` = default). Re-reads the store from disk
+    /// first so refresh schedules the background daemon wrote since the last load
+    /// aren't overwritten.
+    fn save_anisette_url(
+        account_store: &mut Option<AccountStore>,
+        url: Option<String>,
+    ) -> Result<Option<String>, String> {
+        let mut store = Self::init_account_store_sync();
+        store
+            .set_anisette_url_sync(url.clone())
+            .map_err(|e| e.to_string())?;
+        *account_store = Some(store);
+        Ok(url)
+    }
+
+    /// Points the refresh daemon at the best connection for `udid`: USB when the
+    /// device is plugged in, otherwise Wi-Fi (via netmuxd), otherwise nothing.
+    fn sync_refresh_daemon_device(&self, udid: &str) {
+        let Some(daemon_devices) = REFRESH_DAEMON_DEVICES.get() else {
+            return;
+        };
+        let Ok(mut devices) = daemon_devices.lock() else {
+            return;
+        };
+
+        let best = self
+            .devices
+            .iter()
+            .filter(|d| d.udid == udid)
+            .min_by_key(|d| !d.is_usb())
+            .cloned();
+
+        match best {
+            Some(device) => {
+                devices.insert(udid.to_string(), device);
+            }
+            None => {
+                devices.remove(udid);
+            }
+        }
+    }
+
     fn respond_to_next_certificate_reset(&mut self, accepted: bool) {
         if let Some(request) = self.certificate_reset_queue.pop_front() {
             request.respond(accepted);
@@ -206,11 +248,7 @@ impl Impactor {
                     }
                 }
 
-                if let Some(daemon_devices) = REFRESH_DAEMON_DEVICES.get() {
-                    if let Ok(mut devices) = daemon_devices.lock() {
-                        devices.insert(device.udid.clone(), device.clone());
-                    }
-                }
+                self.sync_refresh_daemon_device(&device.udid);
 
                 if let ImpactorScreen::Utilities(_) = self.current_screen {
                     let rppairing_enabled = match &self.current_screen {
@@ -237,13 +275,17 @@ impl Impactor {
                 self.devices.retain(|d| d.device_id != id);
 
                 if self.selected_device.as_ref().map(|d| d.device_id) == Some(id) {
-                    self.selected_device = self.devices.first().cloned();
+                    // Stay on the same phone if it's still reachable another way
+                    // (e.g. unplugged but still on Wi-Fi).
+                    self.selected_device = udid
+                        .as_ref()
+                        .and_then(|udid| self.devices.iter().find(|d| &d.udid == udid))
+                        .or_else(|| self.devices.first())
+                        .cloned();
                 }
 
-                if let (Some(udid), Some(daemon_devices)) = (udid, REFRESH_DAEMON_DEVICES.get()) {
-                    if let Ok(mut devices) = daemon_devices.lock() {
-                        devices.remove(&udid);
-                    }
+                if let Some(udid) = &udid {
+                    self.sync_refresh_daemon_device(udid);
                 }
 
                 if let ImpactorScreen::Utilities(_) = self.current_screen {
@@ -595,6 +637,20 @@ impl Impactor {
                                 }
                             }
                             screen.update(msg).map(Message::SettingsScreen)
+                        }
+                        settings::Message::SaveAnisetteUrl => {
+                            let input = screen.anisette_input(self.account_store.as_ref());
+                            let result =
+                                plume_store::normalize_anisette_url(&input).and_then(|url| {
+                                    Self::save_anisette_url(&mut self.account_store, url)
+                                });
+                            screen.anisette_saved(result);
+                            Task::none()
+                        }
+                        settings::Message::UseDefaultAnisetteUrl => {
+                            let result = Self::save_anisette_url(&mut self.account_store, None);
+                            screen.anisette_saved(result);
+                            Task::none()
                         }
                         settings::Message::SelectLocale(choice) => {
                             self.selected_locale = choice.clone();
