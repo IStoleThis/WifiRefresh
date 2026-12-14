@@ -15,6 +15,8 @@ pub struct AccountStore {
     refreshes: HashMap<String, RefreshDevice>, // UDID -> RefreshDevice (apps?)
     #[serde(default)]
     locale: Option<String>, // None = system locale
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anisette_url: Option<String>, // None = built-in anisette server
     #[serde(skip)]
     path: Option<PathBuf>,
 }
@@ -147,6 +149,22 @@ impl AccountStore {
     pub fn set_locale_sync(&mut self, locale: Option<String>) -> Result<(), Error> {
         self.locale = locale;
         self.save_sync()
+    }
+
+    /// Saved anisette server URL, if the user picked one (see `crate::anisette`).
+    pub fn anisette_url(&self) -> Option<&str> {
+        self.anisette_url.as_deref()
+    }
+
+    /// Saves the anisette server URL; `None` goes back to the built-in server.
+    pub fn set_anisette_url_sync(&mut self, url: Option<String>) -> Result<(), Error> {
+        self.anisette_url = url;
+        self.save_sync()
+    }
+
+    pub async fn set_anisette_url(&mut self, url: Option<String>) -> Result<(), Error> {
+        self.anisette_url = url;
+        self.save().await
     }
 
     pub async fn accounts_add_from_session(

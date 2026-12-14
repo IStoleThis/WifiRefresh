@@ -15,6 +15,12 @@ Some distributions (like Bazzite) may need you to run `sudo update-crypto-polici
 
 [^2]: On Windows, [iTunes](https://support.apple.com/en-us/106372) must be downloaded so Impactor is able to use the drivers for interacting with Apple devices.
 
+> [!NOTE]
+> **About this fork (WifiRefresh).** It adds the following to upstream Impactor, mostly for Linux:
+> - **Wi-Fi install and auto-refresh on Linux** through [netmuxd](https://github.com/jkcoxson/netmuxd), with a Wi-Fi Sync switch under Utilities (`plumesign device --wifi-sync on`). Setup: [docs/linux-wifi-refresh.md](../docs/linux-wifi-refresh.md).
+> - **Your own anisette server** under Settings → Anisette Server, `plumesign account anisette <url>` or `IMPACTOR_ANISETTE_URL`. Setup: [docs/self-hosted-anisette.md](../docs/self-hosted-anisette.md).
+> - **Devices come back after usbmuxd restarts.** Impactor reconnects instead of needing a restart, and prefers USB when a phone is reachable both ways.
+
 ![Demo of app](demo.png)
 
 ### Features

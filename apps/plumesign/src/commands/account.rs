@@ -5,7 +5,7 @@ use anyhow::{Ok, Result};
 use clap::{Args, Subcommand};
 use dialoguer::Select;
 
-use plume_core::{AnisetteConfiguration, auth::Account, developer::DeveloperSession};
+use plume_core::{auth::Account, developer::DeveloperSession};
 use plume_store::AccountStore;
 
 use crate::get_data_path;
@@ -36,6 +36,8 @@ pub enum AccountCommands {
     RegisterDevice(RegisterDeviceArgs),
     /// List all app IDs for a team
     AppIds(AppIdsArgs),
+    /// Show or change the anisette server used for Apple logins
+    Anisette(AnisetteArgs),
 }
 
 #[derive(Debug, Args)]
@@ -90,6 +92,16 @@ pub struct AppIdsArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct AnisetteArgs {
+    /// Server to save, e.g. http://localhost:6969 (omit to show the current one)
+    #[arg(value_name = "URL", conflicts_with = "reset")]
+    pub url: Option<String>,
+    /// Go back to the built-in default server
+    #[arg(long = "reset")]
+    pub reset: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct SwitchArgs {
     /// Email of the account to switch to
     #[arg(value_name = "EMAIL", required = true)]
@@ -106,7 +118,30 @@ pub async fn execute(args: AccountArgs) -> Result<()> {
         AccountCommands::Devices(device_args) => devices(device_args).await,
         AccountCommands::RegisterDevice(register_args) => register_device(register_args).await,
         AccountCommands::AppIds(app_id_args) => app_ids(app_id_args).await,
+        AccountCommands::Anisette(anisette_args) => anisette(anisette_args).await,
     }
+}
+
+async fn anisette(args: AnisetteArgs) -> Result<()> {
+    let mut store = AccountStore::load(&Some(get_settings_path())).await?;
+
+    if args.reset {
+        store.set_anisette_url(None).await?;
+        log::info!("Saved anisette server cleared");
+    } else if let Some(url) = args.url {
+        let url = plume_store::normalize_anisette_url(&url).map_err(anyhow::Error::msg)?;
+        store.set_anisette_url(url).await?;
+        log::info!("Anisette server saved");
+    }
+
+    let config = super::anisette_config();
+    log::info!(
+        "Remote anisette server in use: {} (Apple's ADI library is used instead when present in {})",
+        config.anisette_url_v3(),
+        get_data_path().display()
+    );
+
+    Ok(())
 }
 
 fn get_settings_path() -> PathBuf {
@@ -126,7 +161,7 @@ pub async fn get_authenticated_account() -> Result<DeveloperSession> {
         })?
         .clone();
 
-    let anisette_config = AnisetteConfiguration::default().set_configuration_path(get_data_path());
+    let anisette_config = super::anisette_config();
 
     log::info!("Restoring session for {}...", gsa_account.email());
 
@@ -185,7 +220,7 @@ async fn login(args: LoginArgs) -> Result<()> {
         std::result::Result::Ok(TwoFactorAction::SubmitCode(input.to_string()))
     };
 
-    let anisette_config = AnisetteConfiguration::default().set_configuration_path(get_data_path());
+    let anisette_config = super::anisette_config();
 
     let username = if let Some(user) = args.username {
         user

@@ -14,6 +14,11 @@ async fn main() -> anyhow::Result<()> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = Cli::parse();
 
+    if let Some(url) = &cli.anisette_url {
+        plume_store::normalize_anisette_url(url).map_err(anyhow::Error::msg)?;
+    }
+    commands::set_anisette_url_override(cli.anisette_url.clone());
+
     match cli.command {
         Commands::Sign(args) => commands::sign::execute(args).await?,
         Commands::MachO(args) => commands::macho::execute(args).await?,

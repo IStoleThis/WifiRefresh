@@ -1,6 +1,8 @@
 use iced::{Subscription, window};
-use idevice::usbmuxd::{UsbmuxdConnection, UsbmuxdListenEvent};
+use idevice::usbmuxd::UsbmuxdListenEvent;
+use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 use tray_icon::{TrayIconEvent, menu::MenuEvent};
 
 use crate::{
@@ -37,32 +39,22 @@ pub(crate) fn device_listener() -> Subscription<Message> {
                             }
                         }
 
-                        let Ok(mut muxer) = UsbmuxdConnection::default().await else {
-                            return;
-                        };
-
-                        if let Ok(devices) = muxer.get_devices().await {
-                            for dev in devices {
-                                let device = Device::new(dev).await;
-                                let _ = tx.unbounded_send(Message::DeviceConnected(device));
+                        // On Linux, usbmuxd exits once the last device is unplugged and
+                        // netmuxd can be restarted, so keep reconnecting instead of
+                        // stopping for good the first time the muxer goes away.
+                        let mut known = HashSet::new();
+                        loop {
+                            if let Err(e) = watch_muxer(&tx, &mut known).await {
+                                log::debug!("Device listener lost the muxer: {e}");
                             }
-                        }
-
-                        let Ok(mut stream) = muxer.listen().await else {
-                            return;
-                        };
-
-                        while let Some(event) = stream.next().await {
-                            let msg = match event {
-                                Ok(UsbmuxdListenEvent::Connected(dev)) => {
-                                    Message::DeviceConnected(Device::new(dev).await)
-                                }
-                                Ok(UsbmuxdListenEvent::Disconnected(id)) => {
-                                    Message::DeviceDisconnected(id)
-                                }
-                                Err(_) => continue,
-                            };
-                            let _ = tx.unbounded_send(msg);
+                            // Without a muxer none of its devices are reachable.
+                            for id in known.drain() {
+                                let _ = tx.unbounded_send(Message::DeviceDisconnected(id));
+                            }
+                            if tx.is_closed() {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_secs(2)).await;
                         }
                     });
                 });
@@ -73,6 +65,44 @@ pub(crate) fn device_listener() -> Subscription<Message> {
             },
         )
     })
+}
+
+/// Lists the muxer's devices, then streams attach/detach events until the
+/// connection drops. `known` tracks the device IDs reported so far.
+async fn watch_muxer(
+    tx: &iced::futures::channel::mpsc::UnboundedSender<Message>,
+    known: &mut HashSet<u32>,
+) -> Result<(), String> {
+    use iced::futures::StreamExt;
+
+    let mut muxer = plume_utils::usbmuxd_connection()
+        .await
+        .map_err(|e| e.to_string())?;
+    let devices = muxer.get_devices().await.map_err(|e| e.to_string())?;
+
+    for dev in devices {
+        if known.insert(dev.device_id) {
+            let _ = tx.unbounded_send(Message::DeviceConnected(Device::new(dev).await));
+        }
+    }
+
+    let mut stream = muxer.listen().await.map_err(|e| e.to_string())?;
+    while let Some(event) = stream.next().await {
+        match event {
+            Ok(UsbmuxdListenEvent::Connected(dev)) => {
+                if known.insert(dev.device_id) {
+                    let _ = tx.unbounded_send(Message::DeviceConnected(Device::new(dev).await));
+                }
+            }
+            Ok(UsbmuxdListenEvent::Disconnected(id)) => {
+                known.remove(&id);
+                let _ = tx.unbounded_send(Message::DeviceDisconnected(id));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+
+    Ok(())
 }
 
 pub(crate) fn tray_subscription() -> Subscription<Message> {
@@ -282,7 +312,7 @@ pub(crate) async fn run_installation(
     mut store: Option<&mut plume_store::AccountStore>,
     tx: &std::sync::mpsc::Sender<(String, i32)>,
 ) -> Result<(), String> {
-    use plume_core::{AnisetteConfiguration, CertificateIdentity, developer::DeveloperSession};
+    use plume_core::{CertificateIdentity, developer::DeveloperSession};
     use plume_utils::{Signer, SignerInstallMode, SignerMode};
 
     let package_file: Bundle;
@@ -304,8 +334,7 @@ pub(crate) async fn run_installation(
             let session = DeveloperSession::new(
                 account.adsid().clone(),
                 account.xcode_gs_token().clone(),
-                AnisetteConfiguration::default()
-                    .set_configuration_path(crate::defaults::get_data_path()),
+                crate::defaults::anisette_config(),
             )
             .await
             .map_err(|e| e.to_string())?;
@@ -565,12 +594,12 @@ pub(crate) async fn run_installation(
 
 #[allow(dead_code)]
 pub(crate) async fn export_certificate(account: plume_store::GsaAccount) -> Result<(), String> {
-    use plume_core::{AnisetteConfiguration, CertificateIdentity, developer::DeveloperSession};
+    use plume_core::{CertificateIdentity, developer::DeveloperSession};
 
     let session = DeveloperSession::new(
         account.adsid().clone(),
         account.xcode_gs_token().clone(),
-        AnisetteConfiguration::default().set_configuration_path(crate::defaults::get_data_path()),
+        crate::defaults::anisette_config(),
     )
     .await
     .map_err(|e| e.to_string())?;
@@ -641,12 +670,12 @@ pub(crate) async fn export_certificate(account: plume_store::GsaAccount) -> Resu
 pub(crate) async fn fetch_teams(
     account: &plume_store::GsaAccount,
 ) -> Result<Vec<crate::screen::settings::Team>, String> {
-    use plume_core::{AnisetteConfiguration, developer::DeveloperSession};
+    use plume_core::developer::DeveloperSession;
 
     let session = DeveloperSession::new(
         account.adsid().clone(),
         account.xcode_gs_token().clone(),
-        AnisetteConfiguration::default().set_configuration_path(crate::defaults::get_data_path()),
+        crate::defaults::anisette_config(),
     )
     .await
     .map_err(|e| e.to_string())?;

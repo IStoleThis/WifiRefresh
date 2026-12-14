@@ -72,3 +72,11 @@ pub fn get_data_path() -> PathBuf {
 
     dir
 }
+
+/// Anisette settings for Apple logins and refreshes. Uses the server saved under
+/// Settings → Anisette Server (or `IMPACTOR_ANISETTE_URL`), else the built-in one.
+pub fn anisette_config() -> plume_core::AnisetteConfiguration {
+    let store_path = get_data_path().join("accounts.json");
+    let store = plume_store::AccountStore::load_sync(&Some(store_path)).ok();
+    plume_store::anisette_configuration(get_data_path(), None, store.as_ref())
+}

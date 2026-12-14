@@ -9,7 +9,9 @@ mod tweak;
 use std::path::Path;
 
 pub use bundle::{Bundle, BundleType}; // Bundle helper
-pub use device::{Device, get_device_for_id, install_app_mac}; // Device helper
+#[cfg(target_os = "linux")]
+pub use device::NETMUXD_SOCKET_PATH;
+pub use device::{Device, get_device_for_id, install_app_mac, usbmuxd_addr, usbmuxd_connection}; // Device helper
 pub use options::{
     SignerApp, // Supported app types
     SignerAppReal,
